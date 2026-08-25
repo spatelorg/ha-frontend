@@ -27,6 +27,7 @@ const RATE_IDS = {
   grid: "sensor.grid_power",
   solar: "sensor.solar_power",
   battery: "sensor.battery_power",
+  ev: "sensor.ev_power",
 };
 
 // The card resolves these theme colors via getComputedStyle.
@@ -34,6 +35,7 @@ const computedStyles = createMockComputedStyle({
   "--energy-solar-color": "#ff9800",
   "--energy-grid-consumption-color": "#488fc2",
   "--energy-battery-out-color": "#4db6ac",
+  "--energy-ev-color": "#c8e100",
   "--primary-text-color": "#212121",
 });
 
@@ -44,6 +46,7 @@ interface BuildOptions {
   grid?: boolean;
   solar?: boolean;
   battery?: boolean;
+  ev?: boolean;
 }
 
 const buildEnergyData = (seed: number, o: BuildOptions): EnergyData => {
@@ -51,6 +54,7 @@ const buildEnergyData = (seed: number, o: BuildOptions): EnergyData => {
     grid: o.grid,
     solar: o.solar,
     battery: o.battery,
+    ev: o.ev,
     gas: false,
     water: false,
   });
@@ -65,6 +69,9 @@ const buildEnergyData = (seed: number, o: BuildOptions): EnergyData => {
     } else if (source.type === "battery") {
       source.stat_rate = RATE_IDS.battery;
       ids.push(RATE_IDS.battery);
+    } else if (source.type === "ev") {
+      source.stat_rate = RATE_IDS.ev;
+      ids.push(RATE_IDS.ev);
     }
   }
   const base = generateEnergyData(seed, {
@@ -82,6 +89,16 @@ const buildEnergyData = (seed: number, o: BuildOptions): EnergyData => {
     sumStatistics: false,
   });
   return { ...base, stats: meanStats };
+};
+
+/** Reads the y value out of a chart point, which may be `[x, y]` or
+ * `{ value: [x, y] }` once fillLineGaps has run. */
+const pointY = (point: unknown): number => {
+  const pair =
+    typeof point === "object" && point !== null && "value" in point
+      ? (point as { value: number[] }).value
+      : (point as number[]);
+  return pair[1];
 };
 
 describe("generatePowerSourcesGraphData", () => {
@@ -105,6 +122,77 @@ describe("generatePowerSourcesGraphData", () => {
     expect(
       generatePowerSourcesGraphData({ ...baseParams, energyData })
     ).toMatchSnapshot();
+  });
+
+  it("matches snapshot for grid + solar + battery + EV (hour)", () => {
+    const energyData = buildEnergyData(7, {
+      days: 1,
+      period: "hour",
+      grid: true,
+      solar: true,
+      battery: true,
+      ev: true,
+    });
+    expect(
+      generatePowerSourcesGraphData({ ...baseParams, energyData })
+    ).toMatchSnapshot();
+  });
+
+  it("deducts EV charging power from the consumption line", () => {
+    const energyData = buildEnergyData(8, {
+      days: 1,
+      period: "hour",
+      grid: true,
+      solar: true,
+      battery: true,
+      ev: true,
+    });
+    const { chartData } = generatePowerSourcesGraphData({
+      ...baseParams,
+      energyData,
+    });
+
+    const seriesById = (id: string) =>
+      chartData.find((dataset) => dataset.id === id);
+    const ev = seriesById("ev")!;
+    const usage = seriesById("usage")!;
+    expect(ev).toBeDefined();
+    // Some EV charging actually happens in the fixture, otherwise the
+    // assertion below would hold trivially.
+    expect(ev.data!.some((point) => pointY(point) > 0)).toBe(true);
+
+    const sourceSeries = chartData.filter(
+      (dataset) => dataset.id !== "ev" && dataset.id !== "usage"
+    );
+    usage.data!.forEach((point, i) => {
+      const sourceSum = sourceSeries.reduce(
+        (sum, dataset) => sum + pointY(dataset.data![i]),
+        0
+      );
+      expect(pointY(point)).toBe(Math.max(0, sourceSum - pointY(ev.data![i])));
+    });
+  });
+
+  it("clamps the consumption line at zero when EV exceeds total supply", () => {
+    // Solar only, no grid/battery: any EV draw is unmatched by a configured
+    // source, so home consumption must floor at 0 rather than go negative.
+    const energyData = buildEnergyData(9, {
+      days: 1,
+      period: "hour",
+      grid: false,
+      solar: false,
+      battery: false,
+      ev: true,
+    });
+    const { chartData } = generatePowerSourcesGraphData({
+      ...baseParams,
+      energyData,
+    });
+    const usage = chartData.find((dataset) => dataset.id === "usage")!;
+    expect(usage.data!.length).toBeGreaterThan(0);
+    usage.data!.forEach((point) => {
+      expect(pointY(point)).toBe(0);
+    });
   });
 
   it("matches snapshot for grid-only (hour)", () => {
