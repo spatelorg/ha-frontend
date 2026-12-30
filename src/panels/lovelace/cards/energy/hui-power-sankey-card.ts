@@ -34,6 +34,7 @@ import {
   getPowerFromState,
   validateEnergyCollectionKey,
 } from "../../../../data/energy";
+import { getEVPower, splitEVConsumption } from "../../../../data/energy-ev";
 import { EnergyCollectionController } from "../../../../data/energy-collection-controller";
 import { getStatisticLabel } from "../../../../data/recorder";
 import type {
@@ -54,6 +55,10 @@ import {
 } from "../../../../components/chart/ha-sankey-chart";
 import { MobileAwareMixin } from "../../../../mixins/mobile-aware-mixin";
 import { getEnergyColor } from "./common/color";
+import {
+  computeEVSankeyNode,
+  splitSankeyEVLinks,
+} from "./common/energy-ev-sankey";
 import type { SankeyFlowShare } from "./common/sankey";
 import {
   addSplitSankeyLinks,
@@ -235,6 +240,11 @@ class HuiPowerSankeyCard
     const powerData = this._computePowerData(prefs);
     const computedStyle = getComputedStyle(this);
     const types = energySourcesByType(prefs);
+    // powerData's source flows include the EV, this is the home/EV split
+    const ev = splitEVConsumption(
+      powerData,
+      getEVPower(prefs, (entityId) => this._getCurrentPower(entityId))
+    );
 
     // Calculate dynamic threshold based on total consumption
     const minPowerThreshold =
@@ -247,11 +257,17 @@ class HuiPowerSankeyCard
     const homeNode: Node = {
       id: "home",
       label: types.home?.[0]?.name || this._hassConfig.location_name,
-      value: Math.max(0, powerData.used_total),
+      value: Math.max(0, ev.used_home),
       color: computedStyle.getPropertyValue("--primary-color").trim(),
       index: 1,
     };
     nodes.push(homeNode);
+    // The EV is its own consumer next to home, not a device inside it.
+    if (ev.used_ev > 0) {
+      nodes.push(
+        computeEVSankeyNode(ev.used_ev, this._i18n.localize, computedStyle)
+      );
+    }
 
     const typeNodes: Node[] = [];
     const typeLinks: Link[] = [];
@@ -388,7 +404,9 @@ class HuiPowerSankeyCard
         splitSources,
         typeNodes,
         fillSankeyLinkValues(
-          [homeNode, ...typeNodes].filter((node) => node.value > 0),
+          [{ ...homeNode, value: powerData.used_total }, ...typeNodes].filter(
+            (node) => node.value > 0
+          ),
           typeLinks
         ),
         powerData.measured,
@@ -400,6 +418,7 @@ class HuiPowerSankeyCard
       nodes.push(...typeNodes);
       links.push(...typeLinks);
     }
+    links.splice(0, links.length, ...splitSankeyEVLinks(links, ev));
 
     const deviceLabels = computeEnergyDeviceLabels(
       this._states,

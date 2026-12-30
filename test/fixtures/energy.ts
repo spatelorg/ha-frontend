@@ -20,6 +20,7 @@ export interface EnergyPreferencesOptions {
   battery?: boolean;
   /** A battery measured per direction, after the one with totals */
   batteryDirections?: boolean;
+  ev?: boolean;
   gas?: boolean;
   water?: boolean;
 }
@@ -68,6 +69,12 @@ export const generateEnergyPreferences = (
       stat_energy_from_solar: "sensor.powerwall_from_solar",
       stat_energy_to_home: "sensor.powerwall_to_home",
       stat_energy_to_grid: "sensor.powerwall_to_grid",
+    });
+  }
+  if (options.ev) {
+    sources.push({
+      type: "ev",
+      stat_energy_from: "sensor.ev_charging",
     });
   }
   if (options.gas) {

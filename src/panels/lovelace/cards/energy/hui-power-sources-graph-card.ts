@@ -124,6 +124,7 @@ export class HuiPowerSourcesGraphCard
       energyData?.prefs.energy_sources.flatMap((s) =>
         (s.type === "solar" ||
           s.type === "home" ||
+          s.type === "ev" ||
           s.type === "grid" ||
           s.type === "battery") &&
         s.stat_rate

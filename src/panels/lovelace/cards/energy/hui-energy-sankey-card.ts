@@ -30,6 +30,7 @@ import {
   getSummedData,
   validateEnergyCollectionKey,
 } from "../../../../data/energy";
+import { mergeEVIntoSources } from "../../../../data/energy-ev";
 import { EnergyCollectionController } from "../../../../data/energy-collection-controller";
 import {
   calculateStatisticSumGrowth,
@@ -51,6 +52,10 @@ import type { Link, Node } from "../../../../components/chart/ha-sankey-chart";
 import { formatNumberWithUnit } from "../../../../common/number/format_number";
 import { MobileAwareMixin } from "../../../../mixins/mobile-aware-mixin";
 import { getEnergyColor } from "./common/color";
+import {
+  computeEVSankeyNode,
+  splitSankeyEVLinks,
+} from "./common/energy-ev-sankey";
 import type { SankeyFlowShare } from "./common/sankey";
 import {
   addSplitSankeyLinks,
@@ -172,10 +177,10 @@ class HuiEnergySankeyCard
     const prefs = this._data.prefs;
     const types = energySourcesByType(prefs);
     const { summedData, compareSummedData: _ } = getSummedData(this._data);
-    const { consumption, compareConsumption: __ } = computeConsumptionData(
-      summedData,
-      undefined
-    );
+    const { consumption: evSplit, compareConsumption: __ } =
+      computeConsumptionData(summedData, undefined);
+    // Source links are built with the EV included, then carved out of home
+    const consumption = mergeEVIntoSources(evSplit);
 
     const computedStyle = getComputedStyle(this);
 
@@ -185,13 +190,24 @@ class HuiEnergySankeyCard
     const homeNode: Node = {
       id: "home",
       label: types.home?.[0]?.name || this._hassConfig.location_name,
-      value: Math.max(0, consumption.total.used_total),
+      value: Math.max(0, consumption.total.used_home),
       color: computedStyle.getPropertyValue("--primary-color").trim(),
       index: 1,
     };
     nodes.push(homeNode);
+    // The EV is its own consumer next to home, not a device inside it.
+    if (types.ev) {
+      nodes.push(
+        computeEVSankeyNode(
+          consumption.total.used_ev,
+          this._i18n.localize,
+          computedStyle
+        )
+      );
+    }
 
-    const minEnergyThreshold = homeNode.value * MIN_SANKEY_THRESHOLD_FACTOR;
+    const minEnergyThreshold =
+      Math.max(0, consumption.total.used_total) * MIN_SANKEY_THRESHOLD_FACTOR;
 
     const typeNodes: Node[] = [];
     const typeLinks: Link[] = [];
@@ -344,6 +360,7 @@ class HuiEnergySankeyCard
       nodes.push(...typeNodes);
       links.push(...typeLinks);
     }
+    links.splice(0, links.length, ...splitSankeyEVLinks(links, evSplit.total));
 
     const deviceValue = (statConsumption: string) =>
       statConsumption in this._data!.stats
