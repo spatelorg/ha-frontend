@@ -6,7 +6,10 @@ import { customElement, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import memoizeOne from "memoize-one";
 import type { BarSeriesOption } from "echarts/charts";
-import type { TopLevelFormatterParams } from "echarts/types/dist/shared";
+import type {
+  CallbackDataParams,
+  TopLevelFormatterParams,
+} from "echarts/types/dist/shared";
 import { getEnergyColor } from "./common/color";
 import { sumEnergyStatistics } from "./common/sum-statistics";
 import { consume } from "../../../../common/decorators/consume";
@@ -40,6 +43,7 @@ import {
   getSummedData,
   validateEnergyCollectionKey,
 } from "../../../../data/energy";
+import { mergeEVIntoSources } from "../../../../data/energy-ev";
 import { EnergyCollectionController } from "../../../../data/energy-collection-controller";
 import type { Statistics, StatisticsMetaData } from "../../../../data/recorder";
 import { getStatisticLabel } from "../../../../data/recorder";
@@ -64,6 +68,10 @@ import {
 import type { HaECOption } from "../../../../resources/echarts/echarts";
 import type { CustomLegendOption } from "../../../../components/chart/ha-chart-base";
 import { buildCombinedUsed } from "./energy-usage-graph-combined-used";
+import {
+  carveEVFromUsage,
+  formatEVTooltipTotal,
+} from "./energy-usage-graph-ev";
 
 const colorPropertyMap = {
   to_grid: "--energy-grid-return-color",
@@ -73,6 +81,7 @@ const colorPropertyMap = {
   used_solar: "--energy-solar-color",
   from_battery: "--energy-battery-out-color",
   used_battery: "--energy-battery-out-color",
+  used_ev: "--energy-ev-color",
   used_home: "--primary-color",
 };
 
@@ -92,6 +101,9 @@ const stackOrder = {
   from_grid: 5,
   used_grid: 5,
   used_home: 6,
+  // EV sits on top of the consumption stack so it reads as a slice carved
+  // out of total consumption rather than an extra load added to it.
+  used_ev: 7,
 };
 
 @customElement("hui-energy-usage-graph-card")
@@ -280,6 +292,15 @@ export class HuiEnergyUsageGraphCard
       { num: formatNumber(total, this._i18n.locale) }
     );
 
+  private _formatTooltipTotal = (total: number, params: CallbackDataParams[]) =>
+    formatEVTooltipTotal(
+      total,
+      params,
+      this._i18n.localize,
+      this._i18n.locale,
+      this._formatTotal
+    );
+
   private _createOptions = memoizeOne(
     (
       start: Date,
@@ -299,7 +320,7 @@ export class HuiEnergyUsageGraphCard
         "kWh",
         compareStart,
         compareEnd,
-        this._formatTotal,
+        this._formatTooltipTotal,
         false,
         yAxisFractionDigits
       );
@@ -551,6 +572,9 @@ export class HuiEnergyUsageGraphCard
       used_home:
         energySourcesByType(energyData.prefs).home?.[0]?.name ||
         this._hassConfig.location_name,
+      used_ev: this._i18n.localize(
+        "ui.panel.lovelace.cards.energy.energy_usage_graph.consumed_ev"
+      ),
     };
 
     this._start = energyData.start;
@@ -571,7 +595,7 @@ export class HuiEnergyUsageGraphCard
           energyData.statsCompare,
           energyData.statsMetadata,
           compareSummedData!,
-          compareConsumption!,
+          mergeEVIntoSources(compareConsumption!),
           statIds,
           colorIndices,
           computedStyles,
@@ -601,7 +625,7 @@ export class HuiEnergyUsageGraphCard
         energyData.stats,
         energyData.statsMetadata,
         summedData,
-        consumption,
+        mergeEVIntoSources(consumption),
         statIds,
         colorIndices,
         computedStyles,
@@ -697,6 +721,7 @@ export class HuiEnergyUsageGraphCard
       used_solar: string;
       used_battery: string;
       used_home: string;
+      used_ev: string;
     },
     statLabels: {
       to_grid: Record<string, string>;
@@ -720,6 +745,7 @@ export class HuiEnergyUsageGraphCard
       used_solar?: Record<string, Record<number, number>>;
       used_battery?: Record<string, Record<number, number>>;
       used_home?: Record<string, Record<number, number>>;
+      used_ev?: Record<string, Record<number, number>>;
     } = {};
 
     Object.entries(statIdsByCat).forEach(([key, statIds]) => {
@@ -849,6 +875,10 @@ export class HuiEnergyUsageGraphCard
         );
       }
       combinedData.used_home = { used_home };
+    }
+
+    if (summedData.ev) {
+      carveEVFromUsage(combinedData, consumptionData);
     }
 
     const uniqueKeys = summedData.timestamps;

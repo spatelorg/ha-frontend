@@ -16,6 +16,7 @@ import type {
   WaterGasResource,
   WaterSourceTypeEnergyPreference,
 } from "../../../../data/energy";
+import type { EVSourceTypeEnergyPreference } from "../../../../data/energy-ev";
 import type { StatisticsMetaData } from "../../../../data/recorder";
 import type { Constructor } from "../../../../types";
 
@@ -68,6 +69,8 @@ export interface EnergyWaterSourceEditorParams {
 export interface EnergyDeviceEditorParams {
   device?: DeviceConsumptionEnergyPreference;
   device_consumptions: DeviceConsumptionEnergyPreference[];
+  /** EV statistics, which can't also be a device */
+  ev_sources?: EVSourceTypeEnergyPreference[];
   statsMetadata?: Record<string, StatisticsMetaData>;
   saveCallback: (device: DeviceConsumptionEnergyPreference) => Promise<void>;
 }

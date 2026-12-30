@@ -50,6 +50,19 @@ import {
   ENERGY_UNITS,
   VOLUME_UNITS,
 } from "./recorder";
+import type {
+  EVConsumption,
+  EVConsumptionSeries,
+  EVSourceTypeEnergyPreference,
+} from "./energy-ev";
+import {
+  EV_CONSUMPTION_KEYS,
+  emptyEVConsumptionSeries,
+  emptyEVConsumptionTotals,
+  mergeEVIntoSources,
+  splitEVConsumption,
+  splitHomeAndEV,
+} from "./energy-ev";
 
 export const ENERGY_COLLECTION_KEY_PREFIX = "energy_";
 
@@ -348,6 +361,7 @@ export type EnergySource =
   | HomeSourceTypeEnergyPreference
   | GridSourceTypeEnergyPreference
   | BatterySourceTypeEnergyPreference
+  | EVSourceTypeEnergyPreference
   | GasSourceTypeEnergyPreference
   | WaterSourceTypeEnergyPreference;
 
@@ -436,6 +450,7 @@ export interface EnergySourceByType {
   solar?: SolarSourceTypeEnergyPreference[];
   home?: HomeSourceTypeEnergyPreference[];
   battery?: BatterySourceTypeEnergyPreference[];
+  ev?: EVSourceTypeEnergyPreference[];
   gas?: GasSourceTypeEnergyPreference[];
   water?: WaterSourceTypeEnergyPreference[];
 }
@@ -693,7 +708,7 @@ export const getReferencedStatisticIds = (
       continue;
     }
 
-    if (source.type === "solar") {
+    if (source.type === "solar" || source.type === "ev") {
       statIDs.push(source.stat_energy_from);
       continue;
     }
@@ -775,7 +790,11 @@ export const getReferencedStatisticIdsPower = (
       continue;
     }
 
-    if (source.type === "solar" || source.type === "home") {
+    if (
+      source.type === "solar" ||
+      source.type === "home" ||
+      source.type === "ev"
+    ) {
       statIDs.push(source.stat_rate);
       continue;
     }
@@ -858,6 +877,7 @@ const getEnergyData = async (
     "solar",
     "home",
     "battery",
+    "ev",
     "gas",
     "device",
   ]);
@@ -1876,6 +1896,7 @@ export interface EnergySumData {
   from_battery?: Record<number, number>;
   solar?: Record<number, number>;
   home?: Record<number, number>;
+  ev?: Record<number, number>;
   // Set together, only when a battery has direction statistics
   grid_to_battery?: Record<number, number>;
   solar_to_battery?: Record<number, number>;
@@ -1891,6 +1912,7 @@ export interface EnergySumData {
     from_battery?: number;
     solar?: number;
     home?: number;
+    ev?: number;
     grid_to_battery?: number;
     solar_to_battery?: number;
     battery_to_home?: number;
@@ -1901,7 +1923,9 @@ export interface EnergySumData {
   timestamps: number[];
 }
 
-export interface EnergyConsumptionData {
+// used_total includes the EV. used_{solar,grid,battery} are the split of
+// used_home only, the EV's split is in ev_{solar,grid,battery}.
+export interface EnergyConsumptionData extends EVConsumptionSeries {
   used_total: Record<number, number>;
   grid_to_battery: Record<number, number>;
   battery_to_grid: Record<number, number>;
@@ -1919,7 +1943,7 @@ export interface EnergyConsumptionData {
     used_solar: number;
     used_grid: number;
     used_battery: number;
-  };
+  } & EVConsumption;
 }
 
 export const getSummedData = memoizeOne(
@@ -1955,6 +1979,11 @@ const getSummedDataPartial = (
 
     if (source.type === "home") {
       statIds.home = [source.stat_energy_to];
+      continue;
+    }
+
+    if (source.type === "ev") {
+      (statIds.ev ??= []).push(source.stat_energy_from);
       continue;
     }
 
@@ -2067,6 +2096,7 @@ const computeConsumptionDataPartial = (
     used_solar: {},
     used_grid: {},
     used_battery: {},
+    ...emptyEVConsumptionSeries(),
     total: {
       used_total: 0,
       grid_to_battery: 0,
@@ -2076,6 +2106,7 @@ const computeConsumptionDataPartial = (
       used_solar: 0,
       used_grid: 0,
       used_battery: 0,
+      ...emptyEVConsumptionTotals(),
     },
   };
 
@@ -2090,16 +2121,7 @@ const computeConsumptionDataPartial = (
   data.timestamps.forEach((t) => {
     const homeUsed = data.home?.[t];
     const hasHome = homeUsed !== undefined && homeUsed !== null;
-    const {
-      grid_to_battery,
-      battery_to_grid,
-      used_solar,
-      used_grid,
-      used_battery,
-      used_total,
-      solar_to_battery,
-      solar_to_grid,
-    } = computeConsumptionSingle(
+    const flows = computeConsumptionSingle(
       {
         from_grid: fromGrid && (fromGrid[t] ?? 0),
         to_grid: toGrid && (toGrid[t] ?? 0),
@@ -2118,10 +2140,29 @@ const computeConsumptionDataPartial = (
           }
         : undefined
     );
+    const usedTotal = hasHome ? Math.max(homeUsed, 0) : flows.used_total;
+    // Clamp the EV once, so its source split matches used_ev
+    const { used_home, used_ev } = splitHomeAndEV(usedTotal, data.ev?.[t]);
+    const {
+      grid_to_battery,
+      battery_to_grid,
+      used_solar,
+      used_grid,
+      used_battery,
+      ev_solar,
+      ev_grid,
+      ev_battery,
+      solar_to_battery,
+      solar_to_grid,
+    } = splitEVConsumption(flows, used_ev);
 
-    const usedTotal = hasHome ? Math.max(homeUsed, 0) : used_total;
     outData.used_total[t] = usedTotal;
     total.used_total += usedTotal;
+    const ev = { used_home, used_ev, ev_solar, ev_grid, ev_battery };
+    for (const key of EV_CONSUMPTION_KEYS) {
+      outData[key][t] = ev[key];
+      total[key] += ev[key];
+    }
     outData.used_grid![t] = used_grid;
     total.used_grid += used_grid;
     outData.used_solar![t] = used_solar;
@@ -2370,9 +2411,9 @@ export const calculateSolarConsumedGauge = (
   if (!data.total.solar) {
     return undefined;
   }
-  const { consumption, compareConsumption: _ } = computeConsumptionData(
-    data,
-    undefined
+  // Solar used by the EV is consumed too
+  const consumption = mergeEVIntoSources(
+    computeConsumptionData(data, undefined).consumption
   );
   if (!hasBattery) {
     const solarProduction = data.total.solar;
@@ -3014,6 +3055,14 @@ export const downloadEnergyData = (
         consumption.solar_to_grid
       );
     }
+  }
+
+  if (summedData.ev) {
+    processConsumptionData(
+      "calculated_consumed_ev",
+      electricUnit,
+      consumption.used_ev
+    );
   }
 
   if (

@@ -123,11 +123,14 @@ export class HaEnergyDeviceEditor extends EnergyEditorMixin(
     this._error = undefined;
     this._saving = false;
     this._computePossibleParents();
+    const evSources = params.ev_sources ?? [];
     this._excludeList = params.device_consumptions
       .map((entry) => entry.stat_consumption)
+      .concat(evSources.map((entry) => entry.stat_energy_from))
       .filter((id) => id !== this._device?.stat_consumption);
     this._excludeListPower = params.device_consumptions
       .map((entry) => entry.stat_rate)
+      .concat(evSources.map((entry) => entry.stat_rate))
       .filter((id) => id && id !== this._device?.stat_rate) as string[];
     this._initDirtyTracking({ type: "deep" }, this._device ?? null);
     const { stat_consumption } = params.device

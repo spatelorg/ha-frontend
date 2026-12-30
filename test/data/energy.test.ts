@@ -29,6 +29,8 @@ import {
   EMPTY_PREFERENCES,
   CompareMode,
   computeConsumptionData,
+  getSummedData,
+  downloadEnergyData,
 } from "../../src/data/energy";
 import type {
   EnergyData,
@@ -37,11 +39,23 @@ import type {
   EnergySource,
   EnergySumData,
 } from "../../src/data/energy";
+import {
+  mergeEVIntoSources,
+  splitEVConsumption,
+} from "../../src/data/energy-ev";
+import { splitSankeyEVLinks } from "../../src/panels/lovelace/cards/energy/common/energy-ev-sankey";
+import { carveEVFromUsage } from "../../src/panels/lovelace/cards/energy/energy-usage-graph-ev";
+import {
+  generateEnergyData,
+  generateEnergyPreferences,
+} from "../fixtures/energy";
 import type { DeviceRegistryEntry } from "../../src/data/device/device_registry";
 import type { EntityRegistryDisplayEntry } from "../../src/data/entity/entity_registry";
 import { StatisticMeanType } from "../../src/data/recorder";
 import type { StatisticsMetaData } from "../../src/data/recorder";
 import { createMockEntityState, createMockHass } from "../fixtures/hass";
+
+vi.mock("../../src/util/file_download", () => ({ fileDownload: vi.fn() }));
 
 const checkConsumptionResult = (
   input: {
@@ -3044,5 +3058,265 @@ describe("calculateGridNetCost", () => {
         "sensor.import_cost": series(null),
       })
     );
+  });
+});
+
+describe("EV categorization", () => {
+  const base = {
+    from_grid: 10,
+    to_grid: 0,
+    solar: 0,
+    to_battery: 0,
+    from_battery: 0,
+  };
+  const split = (
+    input: Parameters<typeof computeConsumptionSingle>[0],
+    ev?: number
+  ) => splitEVConsumption(computeConsumptionSingle(input), ev);
+
+  it("leaves everything untouched when no EV is configured", () => {
+    const result = split(base);
+    assert.equal(result.used_ev, 0);
+    assert.equal(result.used_home, result.used_total);
+    assert.equal(result.used_grid, 10);
+    assert.equal(result.ev_grid, 0);
+  });
+
+  it("deducts the EV from home without changing the total", () => {
+    const result = split(base, 4);
+    assert.equal(result.used_total, 10);
+    assert.equal(result.used_ev, 4);
+    assert.equal(result.used_home, 6);
+    // Grid was the only source, so the whole EV draw is attributed to it.
+    assert.equal(result.used_grid, 6);
+    assert.equal(result.ev_grid, 4);
+  });
+
+  it("splits the EV across sources in proportion to the mix", () => {
+    // 12 consumed: 6 solar, 2 battery, 4 grid. EV takes half of it.
+    const result = split(
+      {
+        from_grid: 4,
+        to_grid: 0,
+        solar: 6,
+        to_battery: 0,
+        from_battery: 2,
+      },
+      6
+    );
+    assert.equal(result.used_total, 12);
+    assert.equal(result.used_ev, 6);
+    assert.equal(result.used_home, 6);
+    assert.equal(result.ev_solar, 3);
+    assert.equal(result.ev_battery, 1);
+    assert.equal(result.ev_grid, 2);
+    assert.equal(result.used_solar, 3);
+    assert.equal(result.used_battery, 1);
+    assert.equal(result.used_grid, 2);
+  });
+
+  it("clamps an EV reading larger than total consumption", () => {
+    const result = split(base, 25);
+    assert.equal(result.used_ev, 10);
+    assert.equal(result.used_home, 0);
+    assert.equal(result.used_grid, 0);
+    assert.equal(result.ev_grid, 10);
+  });
+
+  it("keeps the invariant when the interval is a net export", () => {
+    const result = split(
+      { from_grid: 0, to_grid: 5, solar: 8, to_battery: 0, from_battery: 0 },
+      2
+    );
+    // Net consumption is 3; used_ev never exceeds it.
+    assert.equal(result.used_total, 3);
+    assert.equal(result.used_ev, 2);
+    assert.equal(result.used_home, 1);
+  });
+
+  it("picks up an ev energy source end to end", () => {
+    const withEv = generateEnergyData(11, {
+      days: 1,
+      prefs: generateEnergyPreferences({ grid: true, solar: true, ev: true }),
+    });
+    const { summedData } = getSummedData(withEv);
+    // The ev source must be summed into its own bucket.
+    assert.isAbove(summedData.total.ev!, 0);
+
+    const { consumption } = computeConsumptionData(summedData, undefined);
+    assert.isAbove(consumption.total.used_ev, 0);
+    assert.approximately(
+      consumption.total.used_home + consumption.total.used_ev,
+      consumption.total.used_total,
+      1e-9
+    );
+
+    // Same data without the ev source: home takes the whole total back.
+    const withoutEv = generateEnergyData(11, {
+      days: 1,
+      prefs: generateEnergyPreferences({ grid: true, solar: true }),
+    });
+    const { consumption: plain } = computeConsumptionData(
+      getSummedData(withoutEv).summedData,
+      undefined
+    );
+    assert.equal(plain.total.used_ev, 0);
+    assert.equal(plain.total.used_home, plain.total.used_total);
+    assert.isBelow(consumption.total.used_home, plain.total.used_home);
+  });
+
+  it("deducts the EV once from a home meter reading", () => {
+    // The home meter measures the whole house, EV included
+    const { consumption } = computeConsumptionData(
+      {
+        from_grid: { 1: 10 },
+        home: { 1: 12 },
+        ev: { 1: 4 },
+        total: {},
+        timestamps: [1],
+      },
+      undefined
+    );
+    assert.equal(consumption.used_total[1], 12);
+    assert.equal(consumption.used_ev[1], 4);
+    assert.equal(consumption.used_home[1], 8);
+    // The source split still comes from the source meters
+    assert.equal(consumption.used_grid[1], 6);
+    assert.equal(consumption.ev_grid[1], 4);
+  });
+
+  it("splits the EV from home with a home meter and no source", () => {
+    const { consumption } = computeConsumptionData(
+      { home: { 1: 5 }, ev: { 1: 3 }, total: {}, timestamps: [1] },
+      undefined
+    );
+    assert.equal(consumption.used_ev[1], 3);
+    assert.equal(consumption.used_home[1], 2);
+  });
+
+  it("keeps the usage bars whole when the home meter caps the EV", () => {
+    const { consumption } = computeConsumptionData(
+      {
+        from_grid: { 1: 10 },
+        home: { 1: 3 },
+        ev: { 1: 8 },
+        total: {},
+        timestamps: [1],
+      },
+      undefined
+    );
+    assert.equal(consumption.used_ev[1], 3);
+    assert.equal(consumption.ev_grid[1], 3);
+    assert.equal(consumption.used_grid[1], 7);
+    const usage = { from_grid: { "sensor.grid": { 1: 10 } } };
+    carveEVFromUsage(usage, mergeEVIntoSources(consumption));
+    assert.equal(
+      usage.from_grid["sensor.grid"][1] + (usage as any).used_ev.used_ev[1],
+      10
+    );
+  });
+
+  it("counts solar used by the EV as self-consumed", () => {
+    for (const hasBattery of [false, true]) {
+      assert.equal(
+        calculateSolarConsumedGauge(hasBattery, {
+          solar: { 1: 10 },
+          ev: { 1: 8 },
+          total: { solar: 10 },
+          timestamps: [1],
+        }),
+        100
+      );
+    }
+  });
+
+  const downloadCsv = async (energySources: EnergySource[]) => {
+    let blob: Blob | undefined;
+    vi.stubGlobal("window", {
+      URL: {
+        createObjectURL: (value: Blob) => {
+          blob = value;
+          return "csv";
+        },
+      },
+    });
+    const prefs = {
+      energy_sources: energySources,
+      device_consumption: [],
+    } as unknown as EnergyPreferences;
+    const stat = (change: number) => [{ start: 1, end: 2, change }];
+    downloadEnergyData(
+      {
+        prefs,
+        state: {
+          prefs,
+          info: { cost_sensors: {} },
+          stats: { "sensor.grid": stat(10), "sensor.ev": stat(8) },
+        },
+      } as any,
+      "EUR"
+    );
+    vi.unstubAllGlobals();
+    return (await blob!.text()).split("\n");
+  };
+
+  it("adds the EV to the calculated CSV rows", async () => {
+    const grid = {
+      type: "grid",
+      stat_energy_from: "sensor.grid",
+    } as EnergySource;
+    const rows = await downloadCsv([
+      grid,
+      { type: "ev", stat_energy_from: "sensor.ev" },
+    ]);
+    assert.include(rows, ",calculated_consumed_grid,kWh,2");
+    assert.include(rows, ",calculated_consumed_ev,kWh,8");
+    assert.notInclude((await downloadCsv([grid])).join(), "consumed_ev");
+  });
+
+  it("carves the EV out of the usage bars", () => {
+    const { consumption } = computeConsumptionData(
+      {
+        from_grid: { 1: 10 },
+        home: { 1: 16 },
+        ev: { 1: 8 },
+        total: {},
+        timestamps: [1],
+      },
+      undefined
+    );
+    const usage = {
+      from_grid: { "sensor.grid": { 1: 10 } },
+      used_home: { used_home: { 1: 6 } },
+    };
+    carveEVFromUsage(usage, mergeEVIntoSources(consumption));
+    // 8 of the EV came from the grid, the rest is unmetered
+    assert.equal(usage.from_grid["sensor.grid"][1], 2);
+    assert.equal(usage.used_home.used_home[1], 6);
+    assert.equal((usage as any).used_ev.used_ev[1], 8);
+  });
+
+  it("moves the EV share of each home link to the ev node", () => {
+    const links = splitSankeyEVLinks(
+      [
+        { source: "grid:sensor.a", target: "home", value: 6 },
+        { source: "grid", target: "battery_in", value: 1 },
+        { source: "solar", target: "home", value: 4 },
+      ],
+      {
+        used_grid: 3,
+        ev_grid: 3,
+        used_solar: 4,
+        ev_solar: 0,
+        used_battery: 0,
+        ev_battery: 0,
+      }
+    );
+    assert.deepEqual(links, [
+      { source: "grid:sensor.a", target: "home", value: 3 },
+      { source: "grid:sensor.a", target: "ev", value: 3 },
+      { source: "grid", target: "battery_in", value: 1 },
+      { source: "solar", target: "home", value: 4 },
+    ]);
   });
 });

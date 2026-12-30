@@ -29,6 +29,7 @@ import type {
 } from "../../../../data/energy";
 import {
   computeEnergyDeviceLabels,
+  energySourcesByType,
   saveEnergyPreferences,
 } from "../../../../data/energy";
 import type { StatisticsMetaData } from "../../../../data/recorder";
@@ -285,6 +286,7 @@ export class EnergyDeviceSettings extends LitElement {
         statsMetadata: this.statsMetadata,
         device: device ? { ...device } : undefined,
         device_consumptions: preferences.device_consumption,
+        ev_sources: energySourcesByType(preferences).ev,
         saveCallback: (newDevice) => this._saveDevice(newDevice, device),
       },
     };

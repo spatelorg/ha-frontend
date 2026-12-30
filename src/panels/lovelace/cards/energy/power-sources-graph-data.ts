@@ -13,6 +13,12 @@ import { LinearGradient } from "../../../../resources/echarts/echarts";
 import type { HomeAssistant } from "../../../../types";
 import { getEnergyColor } from "./common/color";
 import { fillLineGaps } from "./common/energy-chart-options";
+import { getEVPower } from "../../../../data/energy-ev";
+import {
+  deductEVFromUsage,
+  isSourceSeries,
+  pushEVSeries,
+} from "./power-sources-graph-ev";
 
 type PowerSourceType = "solar" | "grid" | "battery";
 
@@ -143,8 +149,11 @@ export function getPowerLegendValues(
       }
     }
   }
+  const evWatts = getEVPower(energyData.prefs, (id) =>
+    getPowerFromState(states[id])
+  );
   const keys = Object.keys(watts);
-  if (!keys.length && homeWatts === undefined) {
+  if (!keys.length && homeWatts === undefined && evWatts === undefined) {
     return {};
   }
   const values: Record<string, string> = {};
@@ -153,7 +162,12 @@ export function getPowerLegendValues(
     values[key] = formatPower(watts[key]);
     total += watts[key];
   }
-  values.usage = formatPower(Math.max(0, homeWatts ?? total));
+  values.usage = formatPower(
+    Math.max(0, (homeWatts ?? total) - (evWatts ?? 0))
+  );
+  if (evWatts !== undefined) {
+    values.ev = formatPower(evWatts);
+  }
   return values;
 }
 
@@ -364,6 +378,13 @@ export function generatePowerSourcesGraphData(
     });
   });
 
+  const evStatIds = energyData.prefs.energy_sources.flatMap((source) =>
+    source.type === "ev" && source.stat_rate ? [source.stat_rate] : []
+  );
+  const evData = evStatIds.length
+    ? processData(evStatIds.map(getStatsWithCurrent), trackY).positive
+    : undefined;
+
   const pushSeries = (
     group: SeriesGroup,
     data: [number, number][],
@@ -432,6 +453,18 @@ export function generatePowerSourcesGraphData(
     });
   });
 
+  if (evData) {
+    pushEVSeries(
+      datasets,
+      legendData!,
+      evData,
+      commonSeriesOptions,
+      localize,
+      computedStyles,
+      legendValues.ev
+    );
+  }
+
   const start = energyData.start;
   const end = energyData.end || endOfToday();
 
@@ -465,12 +498,15 @@ export function generatePowerSourcesGraphData(
   // and the savings grow with the series count. Evaluation order, the
   // typeof/`in` branch outcome, and the float-addition order are all
   // unchanged, so `usageData` is bit-identical.
-  const firstData = chartData[0]?.data;
+  // The EV line is a consumer overlay, not a source
+  const sourceData = chartData.filter(isSourceSeries);
+  const firstData = (sourceData[0] ?? (homeStats.length ? null : chartData[0]))
+    ?.data;
   if (firstData) {
-    const numDatasets = chartData.length;
+    const numDatasets = sourceData.length;
     const datasetData: NonNullable<LineSeriesOption["data"]>[] = [];
     for (let d = 0; d < numDatasets; d++) {
-      datasetData.push(chartData[d].data!);
+      datasetData.push(sourceData[d].data!);
     }
     const numPoints = firstData.length;
     for (let i = 0; i < numPoints; i++) {
@@ -498,6 +534,7 @@ export function generatePowerSourcesGraphData(
       usageData.push([(stat.start + stat.end) / 2, Math.max(0, stat.mean!)]);
     }
   }
+  deductEVFromUsage(usageData, chartData);
   chartData.push({
     ...commonSeriesOptions,
     id: "usage",

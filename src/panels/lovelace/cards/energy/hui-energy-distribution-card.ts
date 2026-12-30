@@ -61,6 +61,13 @@ import {
   energyFlowDotsStyles,
   renderEnergyFlowDots,
 } from "./energy-flow-dots";
+import {
+  computeConsumerFlows,
+  energyDistributionEvStyles,
+  renderConsumerGroup,
+  renderEvCircle,
+  renderEvWaterRow,
+} from "./energy-distribution-ev";
 
 // Flows are differences of sums; anything that rounds to 0 Wh is noise
 const hasFlow = (value: number | null): value is number =>
@@ -224,6 +231,8 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
     );
     const hasSolarProduction = types.solar !== undefined;
     const hasBattery = types.battery !== undefined;
+    // EV is a consumer, deducted from home and drawn as its own node.
+    const hasEv = types.ev !== undefined;
     const hasGas = types.gas !== undefined;
     const hasWater = types.water !== undefined;
     const gasUnit = this._data.gasUnit;
@@ -368,7 +377,7 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
       0
     );
 
-    const totalHomeConsumption = Math.max(0, consumption.total.used_total);
+    const totalHomeConsumption = Math.max(0, consumption.total.used_home);
 
     let lowCarbonEnergy: number | undefined;
     let highCarbonConsumption: number | undefined;
@@ -419,13 +428,15 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
       highCarbonConsumption,
     });
 
+    const consumerFlows = computeConsumerFlows(consumption.total);
+
     const totalLines =
-      gridConsumption +
+      consumerFlows.grid +
       homeToGrid +
-      (solarConsumption || 0) +
+      consumerFlows.solar +
       (solarToGrid || 0) +
       (solarToBattery || 0) +
-      (batteryConsumption || 0) +
+      consumerFlows.battery +
       (batteryFromGrid || 0) +
       (batteryToGrid || 0);
 
@@ -436,6 +447,7 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
       returnedToGrid || 0,
       totalFromGrid || 0,
       totalHomeConsumption,
+      consumption.total.used_ev,
       totalBatteryIn || 0,
       totalBatteryOut || 0
     );
@@ -526,7 +538,7 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
                           </div>
                           <div class="flow">
                             <svg width="80" height="30">
-                              <path d="M40 0 v30" id="gas" />
+                              <path d="M40 0 v${hasEv ? 22 : 30}" id="gas" />
                             </svg>
                             ${renderEnergyFlowDots([
                               !this._reducedMotion &&
@@ -555,7 +567,10 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
                             </div>
                             <div class="flow">
                               <svg width="80" height="30">
-                                <path d="M40 0 v30" id="water" />
+                                <path
+                                  d="M40 0 v${hasEv ? 22 : 30}"
+                                  id="water"
+                                />
                               </svg>
                               ${renderEnergyFlowDots([
                                 !this._reducedMotion &&
@@ -713,14 +728,14 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
                 }
               </div>
               ${
-                hasGas && hasWater
+                hasGas && hasWater && !hasEv
                   ? ""
                   : html`<span class="label">${homeName}</span>`
               }
             </div>
           </div>
           ${
-            hasBattery || (hasGas && hasWater)
+            hasBattery || hasEv || (hasGas && hasWater)
               ? html`<div class="row">
                   <div class="spacer"></div>
                   ${
@@ -771,7 +786,7 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
                       : html`<div class="spacer"></div>`
                   }
                   ${
-                    hasGas && hasWater
+                    hasGas && hasWater && !hasEv
                       ? html`<div class="circle-container water bottom">
                           <div class="flow">
                             <svg width="80" height="30">
@@ -800,14 +815,40 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
                             )}</span
                           >
                         </div>`
-                      : html`<div class="spacer"></div>`
+                      : hasEv
+                        ? // Sits directly under home so the group box can
+                          // enclose the two of them and nothing else
+                          renderEvCircle(
+                            this._i18n.localize,
+                            this._i18n.locale,
+                            consumption.total,
+                            targetEnergyUnit,
+                            hasSolarProduction,
+                            Boolean(hasGrid)
+                          )
+                        : html`<div class="spacer"></div>`
                   }
                 </div>`
               : ""
           }
+          ${
+            // Water, being a source, is pushed to its own row below the box
+            hasEv && hasGas && hasWater
+              ? renderEvWaterRow(
+                  this._i18n.localize,
+                  this._i18n.locale,
+                  waterUsage,
+                  this._data.waterUnit,
+                  !this._reducedMotion
+                )
+              : nothing
+          }
+          ${hasEv ? renderConsumerGroup(hasGas && hasWater) : nothing}
           <div
             class="lines ${classMap({
-              high: hasBattery || (hasGas && hasWater),
+              high: hasBattery || hasEv || (hasGas && hasWater),
+              "above-water-row": hasEv && hasGas && hasWater,
+              "with-consumer-group": hasEv,
             })}"
           >
             <div class="flow">
@@ -835,7 +876,7 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
                     class="solar"
                     d="M${hasBattery ? 55 : 53},0 v15 c0,${
                       hasBattery ? "35 10,30 30,30" : "40 10,35 30,35"
-                    } h20"
+                    } h${hasEv ? 15 : 20}"
                     vector-effect="non-scaling-stroke"
                   ></path>`
                     : ""
@@ -845,7 +886,7 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
                     ? svg`<path
                     id="battery-house"
                     class="battery-house"
-                    d="M55,100 v-15 c0,-35 10,-30 30,-30 h20"
+                    d="M55,100 v-15 c0,-35 10,-30 30,-30 h${hasEv ? 15 : 20}"
                     vector-effect="non-scaling-stroke"
                   ></path>
                   ${
@@ -894,15 +935,15 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
                         className: "return",
                         duration: 6 - (solarToGrid / totalLines) * 5,
                       },
-                      hasFlow(solarConsumption) && {
+                      hasFlow(consumerFlows.solar) && {
                         path: "solar",
                         className: "solar",
-                        duration: 6 - (solarConsumption / totalLines) * 5,
+                        duration: 6 - (consumerFlows.solar / totalLines) * 5,
                       },
-                      hasFlow(gridConsumption) && {
+                      hasFlow(consumerFlows.grid) && {
                         path: "grid",
                         className: "grid",
-                        duration: 6 - (gridConsumption / totalLines) * 5,
+                        duration: 6 - (consumerFlows.grid / totalLines) * 5,
                       },
                       hasFlow(homeToGrid) && {
                         path: "grid",
@@ -915,10 +956,10 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
                         className: "battery-solar",
                         duration: 6 - (solarToBattery / totalLines) * 5,
                       },
-                      hasFlow(batteryConsumption) && {
+                      hasFlow(consumerFlows.battery) && {
                         path: "battery-house",
                         className: "battery-house",
-                        duration: 6 - (batteryConsumption / totalLines) * 5,
+                        duration: 6 - (consumerFlows.battery / totalLines) * 5,
                       },
                       hasFlow(batteryFromGrid) && {
                         path: "battery-grid",
@@ -959,6 +1000,7 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
 
   static styles = css`
     ${energyFlowDotsStyles}
+    ${energyDistributionEvStyles}
     :host {
       --mdc-icon-size: 24px;
     }
