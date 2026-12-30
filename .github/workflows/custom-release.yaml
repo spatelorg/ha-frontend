@@ -1,0 +1,60 @@
+# Tests this fork's dashboard, builds it as a wheel and attaches it to a GitHub release.
+# Runs on tags like custom-2026.12.4.1, which the release tool pushes.
+name: Custom release
+
+on:
+  push:
+    tags: ["custom-*"]
+
+permissions:
+  contents: read
+
+env:
+  NODE_OPTIONS: --max_old_space_size=6144
+
+jobs:
+  test:
+    if: github.repository_owner == 'spatelorg'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Generate resources
+        run: ./node_modules/.bin/gulp gen-icons-json build-translations build-locale-data gather-gallery-pages
+        env:
+          SKIP_FETCH_NIGHTLY_TRANSLATIONS: "1"
+      - name: Types
+        run: pnpm run lint:types
+      - name: Energy tests
+        run: pnpm run test energy power
+
+  release:
+    if: github.repository_owner == 'spatelorg'
+    permissions:
+      contents: write
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: ./.github/actions/setup
+      - name: Build
+        env:
+          SKIP_FETCH_NIGHTLY_TRANSLATIONS: "1"
+        run: |
+          python3 -m pip install -q build
+          script/build_frontend
+          # After the build: the dashboard's own scripts only accept an upstream version number.
+          sed -i -E "s/^(version +=) \"([0-9.]+)\"/\1 \"\2+custom.${GITHUB_REF_NAME##*.}\"/" pyproject.toml
+          sed -nE 's/^version += "(.*\+custom\..*)"/\1/p' pyproject.toml > hass_frontend/custom-release.txt
+          test -s hass_frontend/custom-release.txt
+          python3 -m build -q --wheel
+          ls -l dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.whl -R "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Custom Home Assistant dashboard."
